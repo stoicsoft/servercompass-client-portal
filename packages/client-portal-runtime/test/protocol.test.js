@@ -10,7 +10,7 @@ import { validateBrowserRequest } from '../gateway/security.js';
 test('protocol rejects unknown permissions and accepts the scoped baseline', () => {
   const policy = { id: 'link', installationId: 'install', targetStackRef: 'stack', expectedProjectName: 'project', clientLabel: 'Client', tokenHash: 'a'.repeat(64), tokenVersion: 1, expiresAt: Date.now() + 1000, permissions: ['view_status', 'view_metrics'] };
   assert.equal(PROTOCOL_VERSION, 3);
-  assert.equal(SCHEMA_VERSION, 3);
+  assert.equal(SCHEMA_VERSION, 4);
   assert.deepEqual(validateLinkPolicy(policy).permissions, ['view_status', 'view_metrics']);
   assert.deepEqual(validateLinkPolicy({ ...policy, permissions: [...policy.permissions, 'start', 'suspend'] }).permissions, ['view_status', 'view_metrics', 'start', 'suspend']);
   assert.throws(() => validateLinkPolicy({ ...policy, permissions: [...policy.permissions, 'shell'] }));
@@ -49,10 +49,10 @@ test('HTTP helpers cap JSON bodies and ignore malformed cookies', async () => {
 test('broker schema persists operation, link, session, audit, metrics, and rate-limit state', () => {
   const db = openBrokerDatabase(':memory:');
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name);
-  assert.deepEqual(['runtime_metadata', 'applied_operations', 'links', 'link_revisions', 'sessions', 'audit_events', 'resource_points_1m', 'resource_points_5m', 'stack_snapshots', 'rate_limit_checkpoints', 'action_operations'].every((name) => tables.includes(name)), true);
+  assert.deepEqual(['runtime_metadata', 'applied_operations', 'links', 'link_revisions', 'sessions', 'audit_events', 'resource_points_1m', 'resource_points_5m', 'stack_snapshots', 'rate_limit_checkpoints', 'action_operations', 'link_targets'].every((name) => tables.includes(name)), true);
   assert.equal(db.prepare("SELECT value FROM runtime_metadata WHERE key='actions_enabled'").get().value, 'false');
   assert.equal(db.prepare("SELECT value FROM runtime_metadata WHERE key='lifecycle_enabled'").get().value, 'false');
-  assert.equal(db.prepare("SELECT value FROM runtime_metadata WHERE key='schema_version'").get().value, '3');
+  assert.equal(db.prepare("SELECT value FROM runtime_metadata WHERE key='schema_version'").get().value, '4');
   assert.deepEqual(['storage_bytes', 'block_read_bytes', 'block_write_bytes'].every((name) => db.prepare('PRAGMA table_info(resource_points_1m)').all().some((column) => column.name === name)), true);
   assert.equal(db.prepare('PRAGMA table_info(action_operations)').all().some((column) => column.name === 'action_kind'), true);
   assert.equal(db.prepare('PRAGMA table_info(links)').all().some((column) => column.name === 'branding'), true);

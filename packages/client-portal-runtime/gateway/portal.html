@@ -56,6 +56,24 @@
         </div>
       </header>
 
+      <section id="overview" hidden aria-labelledby="overview-heading">
+        <div class="status-hero overview-hero">
+          <div>
+            <p class="eyebrow" id="overview-heading">APPLICATIONS</p>
+            <p class="overview-value" id="overview-summary">—</p>
+            <p class="hero-copy" id="overview-breakdown">Checking applications…</p>
+          </div>
+          <div class="status-meta">
+            <p id="overview-message" class="status-message" role="status" aria-live="polite">Connecting…</p>
+            <p class="subtle" id="overview-updated"></p>
+            <p class="subtle" id="overview-expiry"></p>
+          </div>
+        </div>
+        <ul id="apps" class="app-list" aria-label="Applications"></ul>
+      </section>
+
+      <div id="detail">
+      <button id="back-to-apps" class="quiet-button back-button" type="button" hidden>← All applications</button>
       <section class="status-hero" aria-labelledby="health-heading">
         <div>
           <p class="eyebrow" id="health-heading">CURRENT AVAILABILITY</p>
@@ -63,7 +81,7 @@
           <p class="hero-copy" id="containers">Checking application components…</p>
         </div>
         <div class="status-meta">
-          <p id="message" role="status" aria-live="polite">Connecting…</p>
+          <p id="message" class="status-message" role="status" aria-live="polite">Connecting…</p>
           <p class="subtle" id="updated"></p>
           <p class="subtle" id="session-expiry"></p>
         </div>
@@ -94,6 +112,7 @@
           <div class="actions"><button class="primary" id="start" type="button" hidden>Start application</button><button id="restart" type="button" hidden>Restart application</button><button class="danger" id="suspend" type="button" hidden>Suspend application</button></div>
         </article>
         <article class="card full" id="logs-card" hidden><div class="card-heading"><div><p class="eyebrow">DIAGNOSTICS</p><h2>Recent application logs</h2></div><button id="show-logs" type="button">Load recent logs</button></div><pre id="logs" class="logs" aria-live="polite">Logs are loaded only when requested.</pre></article>
+      </div>
       </div>
       <footer><span id="footer-brand">Secure client portal</span><span>Access remains available until the owner revokes or expires this link.</span></footer>
     </section>

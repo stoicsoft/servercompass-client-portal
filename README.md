@@ -32,6 +32,7 @@ Server Compass Desktop is the desired-state controller. It provisions the runtim
 ## Current capabilities
 
 - Private expiring links with an optional passcode.
+- Group links: one link can cover several applications (up to 50). The client sees an overview and opens each application's dashboard from it.
 - CPU, memory, network rate/total, writable-layer storage, block I/O, uptime, health, and retained history.
 - Optional bounded and redacted application logs.
 - Optional whole-application Start, Restart, and Suspend actions.

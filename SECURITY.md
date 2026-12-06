@@ -25,6 +25,7 @@ This project is pre-1.0. Only the most recent signed release is supported. Serve
 - The public gateway must not have the Docker socket, host mounts, SSH credentials, application secrets, or broker admin credentials.
 - The private broker must not be publicly routed.
 - All Docker reads and mutations must derive scope from the stored link policy and exact immutable labels.
+- On a group link the only client-supplied selector is the opaque per-link `app` key. It must be resolved strictly within the session's own link, and an unknown key must be refused rather than mapped to another application.
 - State-changing requests require permission, CSRF, idempotency, rate-limit, mutation-lease, and audit checks.
 - Revocation and rotation must invalidate existing sessions.
 - The fronting reverse proxy must set or append `X-Forwarded-For`. The gateway trusts exactly `PORTAL_TRUSTED_PROXY_HOPS` proxy hop(s) (default 1) and treats every value further from the proxy as untrusted, so a client cannot spoof the source used for rate-limiting and audit attribution. Set the variable to match the real number of trusted proxies in front of the gateway (`0` disables `X-Forwarded-For` trust entirely).

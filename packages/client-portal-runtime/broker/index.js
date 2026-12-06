@@ -2,7 +2,7 @@ import http from 'node:http';
 import { createHash, createHmac, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
-import { PROTOCOL_VERSION, SCHEMA_VERSION, validateLinkPolicy } from '@servercompass/client-portal-protocol';
+import { PROTOCOL_VERSION, RUNTIME_FEATURES, SCHEMA_VERSION, validateLinkPolicy } from '@servercompass/client-portal-protocol';
 import { openBrokerDatabase } from './schema.js';
 import {
   getStackLogs,
@@ -14,6 +14,7 @@ import {
   suspendStack,
 } from './docker.js';
 import { cookies, json, readJson, resolveClientAddress, safeEqual } from '../shared/http.js';
+import { deriveTargetKey, groupAppEntry, resolveLinkTarget, summarizeGroupApps } from './targets.js';
 
 const port = Number(process.env.PORT ?? 4101);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a valid TCP port');
@@ -35,13 +36,52 @@ const genericAuthError = (response) => json(response, 401, { error: 'Link invali
 const GATEWAY_TRUSTED_HOPS = 1;
 const clientAddress = (request) => resolveClientAddress(request?.headers['x-forwarded-for'], request?.socket?.remoteAddress, GATEWAY_TRUSTED_HOPS);
 
-async function collectStack(stackRef, expectedProjectName) {
-  const attemptedAt = Date.now();
+function collectionErrorCode(error) {
+  const message = error instanceof Error ? error.message : '';
+  return message.includes('authorized stack') || message.includes('Compose project')
+    ? 'PORTAL_SCOPE_MISMATCH'
+    : 'PORTAL_METRICS_UNAVAILABLE';
+}
+
+// Docker's one-shot stats call takes about two seconds per container, so stacks
+// are sampled a few at a time: a link with dozens of applications must still be
+// refreshed inside one collector interval. The limit is shared by everything
+// that samples (the collector, policy validation, post-action refreshes) —
+// separate limits would add up and push Docker past its request timeout.
+const SAMPLING_CONCURRENCY = 6;
+let samplingInFlight = 0;
+const samplingQueue = [];
+
+function releaseSamplingSlot() {
+  const next = samplingQueue.shift();
+  if (next) next();
+  else samplingInFlight -= 1;
+}
+
+// `urgent` requests (a client is waiting on them) go ahead of queued background work.
+async function withSamplingSlot(task, urgent = false) {
+  if (samplingInFlight < SAMPLING_CONCURRENCY) samplingInFlight += 1;
+  else await new Promise((resolve) => { if (urgent) samplingQueue.unshift(resolve); else samplingQueue.push(resolve); });
   try {
-    const [snapshot, metrics] = await Promise.all([
-      getStackSnapshot(stackRef, expectedProjectName),
-      getStackMetrics(stackRef, expectedProjectName),
-    ]);
+    return await task();
+  } finally {
+    releaseSamplingSlot();
+  }
+}
+
+// `recordFailure: false` is for validating a policy that is not active yet: a
+// rejected policy must not mark an application stale for the links that
+// already share it (the snapshot cache is keyed by stack, not by link).
+async function collectStack(stackRef, expectedProjectName, { recordFailure = true, urgent = false } = {}) {
+  let attemptedAt = Date.now();
+  try {
+    const [snapshot, metrics] = await withSamplingSlot(() => {
+      attemptedAt = Date.now();
+      return Promise.all([
+        getStackSnapshot(stackRef, expectedProjectName),
+        getStackMetrics(stackRef, expectedProjectName),
+      ]);
+    }, urgent);
     const bucketAt = Math.floor(attemptedAt / 60_000) * 60_000;
     db.transaction(() => {
       db.prepare(`INSERT OR REPLACE INTO resource_points_1m (stack_ref,bucket_at,cpu_percent,memory_bytes,memory_limit,rx_bytes,tx_bytes,storage_bytes,block_read_bytes,block_write_bytes,running,total) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
@@ -52,23 +92,34 @@ async function collectStack(stackRef, expectedProjectName) {
         .run(stackRef, JSON.stringify(snapshot), JSON.stringify(metrics), attemptedAt, attemptedAt);
     })();
   } catch (error) {
-    const message = error instanceof Error ? error.message : '';
-    const errorCode = message.includes('authorized stack') || message.includes('Compose project')
-      ? 'PORTAL_SCOPE_MISMATCH'
-      : 'PORTAL_METRICS_UNAVAILABLE';
-    db.prepare(`INSERT INTO stack_snapshots (stack_ref,snapshot_json,metrics_json,last_success_at,last_attempt_at,last_error_code)
-      VALUES (?,NULL,NULL,NULL,?,?)
-      ON CONFLICT(stack_ref) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,last_error_code=excluded.last_error_code`)
-      .run(stackRef, attemptedAt, errorCode);
+    if (recordFailure) {
+      db.prepare(`INSERT INTO stack_snapshots (stack_ref,snapshot_json,metrics_json,last_success_at,last_attempt_at,last_error_code)
+        VALUES (?,NULL,NULL,NULL,?,?)
+        ON CONFLICT(stack_ref) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,last_error_code=excluded.last_error_code`)
+        .run(stackRef, attemptedAt, collectionErrorCode(error));
+    }
     throw error;
   }
 }
 
 let collectionRunning = false;
 async function runCollector() {
-  const stacks = db.prepare('SELECT DISTINCT target_stack_ref AS stack_ref,target_project_name AS project_name FROM links WHERE revoked_at IS NULL AND expires_at>?').all(Date.now());
-  for (const { stack_ref: stackRef, project_name: projectName } of stacks) {
+  // Every application an active link can show: the legacy single target plus
+  // each member of a group link.
+  const now = Date.now();
+  const stacks = db.prepare(`
+    SELECT target_stack_ref AS stack_ref,target_project_name AS project_name FROM links WHERE revoked_at IS NULL AND expires_at>?
+    UNION
+    SELECT t.stack_ref AS stack_ref,t.project_name AS project_name FROM link_targets t
+      JOIN links l ON l.id=t.link_id WHERE l.revoked_at IS NULL AND l.expires_at>?
+  `).all(now, now);
+  await Promise.all(stacks.map(async ({ stack_ref: stackRef, project_name: projectName }) => {
     try { await collectStack(stackRef, projectName); } catch { /* cached health carries the named failure */ }
+  }));
+  // Cache rows for stacks no active link shares any more would otherwise linger.
+  const activeRefs = new Set(stacks.map((stack) => stack.stack_ref));
+  for (const { stack_ref: cachedRef } of db.prepare('SELECT stack_ref FROM stack_snapshots').all()) {
+    if (!activeRefs.has(cachedRef)) db.prepare('DELETE FROM stack_snapshots WHERE stack_ref=? AND last_attempt_at<?').run(cachedRef, now - 10 * 60_000);
   }
   const fiveMinuteFloor = Math.floor(Date.now() / 300_000) * 300_000;
   db.exec(`
@@ -140,6 +191,14 @@ async function verifyPasscode(passcode, encoded) {
   return derived.length === expected.length && timingSafeEqual(derived, expected);
 }
 
+// What this session may actually do: the link's grant, narrowed by the
+// session's ceiling (an owner preview is read-only whatever the link grants).
+function effectivePermissions(auth) {
+  const granted = JSON.parse(auth.link.permissions);
+  const ceiling = auth.session.permission_ceiling ? JSON.parse(auth.session.permission_ceiling) : null;
+  return ceiling ? granted.filter((permission) => ceiling.includes(permission)) : granted;
+}
+
 function requirePermission(request, response, permission) {
   const auth = sessionFor(request);
   if (!auth) {
@@ -154,6 +213,31 @@ function requirePermission(request, response, permission) {
   }
   return auth;
 }
+
+function linkTargets(linkId) {
+  return db.prepare('SELECT position,target_key AS key,stack_ref AS stackRef,project_name AS projectName,label FROM link_targets WHERE link_id=? ORDER BY position').all(linkId);
+}
+
+// Resolves the application a public request addresses. The opaque `app` key
+// is the only selector and is matched strictly within the session's own link;
+// every failure has already been answered when this returns null.
+function requireTarget(request, response, url, auth, { required = false } = {}) {
+  const resolved = resolveLinkTarget(auth.link, linkTargets(auth.link.id), url.searchParams.getAll('app'), { required });
+  if (resolved.kind === 'missing') {
+    json(response, 400, { error: 'Choose an application' });
+    return null;
+  }
+  if (resolved.kind === 'unknown') {
+    audit(auth.link.id, 'permission', 'denied', { reason: 'unknown_app' }, request);
+    json(response, 404, { error: 'Application not found' });
+    return null;
+  }
+  return resolved;
+}
+
+// Owner-only audit context: the desktop uses stackRef to attribute a group
+// link's events to the right application. Never returned by the public API.
+const targetAuditDetail = (target) => (target.group ? { app: target.key, stackRef: target.stackRef } : {});
 
 function rateLimit(bucket, limit, windowMs) {
   return db.transaction(() => {
@@ -190,7 +274,7 @@ const stackActions = {
   suspend: { execute: suspendStack, failure: 'Suspend could not be completed' },
 };
 
-async function runStackAction(request, response, auth, action) {
+async function runStackAction(request, response, auth, action, target) {
   const capabilityKey = action === 'restart' ? 'actions_enabled' : 'lifecycle_enabled';
   const capabilityEnabled = db.prepare('SELECT value FROM runtime_metadata WHERE key=?').get(capabilityKey)?.value === 'true';
   if (!capabilityEnabled) return json(response, 403, { error: 'This remote action is disabled by the owner' });
@@ -202,9 +286,9 @@ async function runStackAction(request, response, auth, action) {
   if (!/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey)) {
     return json(response, 400, { error: 'A valid idempotency key is required' });
   }
-  const existingAction = db.prepare('SELECT action_kind,state,status_code,result_json FROM action_operations WHERE link_id=? AND idempotency_key=?').get(auth.link.id, idempotencyKey);
+  const existingAction = db.prepare('SELECT action_kind,stack_ref,state,status_code,result_json FROM action_operations WHERE link_id=? AND idempotency_key=?').get(auth.link.id, idempotencyKey);
   if (existingAction) {
-    if (existingAction.action_kind !== action) {
+    if (existingAction.action_kind !== action || existingAction.stack_ref !== target.stackRef) {
       return json(response, 409, { error: 'This idempotency key was already used for another action' });
     }
     if (existingAction.result_json && existingAction.status_code) {
@@ -213,17 +297,18 @@ async function runStackAction(request, response, auth, action) {
     return json(response, 409, { error: `This ${action} request is already running`, operationId: idempotencyKey });
   }
   const sourceKey = sourceDigest(clientAddress(request));
-  if (rateLimit(`${action}-link:${auth.link.id}`, 1, 60_000) || rateLimit(`${action}-source:${sourceKey}`, 5, 60_000)) {
+  const linkBucket = target.group ? `${action}-link:${auth.link.id}:${target.key}` : `${action}-link:${auth.link.id}`;
+  if (rateLimit(linkBucket, 1, 60_000) || rateLimit(`${action}-source:${sourceKey}`, 5, 60_000)) {
     return json(response, 429, { error: 'Try again later' }, { 'retry-after': '60' });
   }
   try {
     db.prepare(`INSERT INTO action_operations (link_id,idempotency_key,stack_ref,action_kind,state,status_code,result_json,created_at,updated_at)
-      VALUES (?,?,?,?,'running',NULL,NULL,?,?)`).run(auth.link.id, idempotencyKey, auth.link.target_stack_ref, action, Date.now(), Date.now());
+      VALUES (?,?,?,?,'running',NULL,NULL,?,?)`).run(auth.link.id, idempotencyKey, target.stackRef, action, Date.now(), Date.now());
   } catch {
     return json(response, 409, { error: `This ${action} request is already running`, operationId: idempotencyKey });
   }
   const leaseOwner = `public:${auth.link.id}:${randomUUID()}`;
-  if (!acquireLease(auth.link.target_stack_ref, leaseOwner)) {
+  if (!acquireLease(target.stackRef, leaseOwner)) {
     const body = { error: 'Another application operation is running', operationId: idempotencyKey };
     db.prepare("UPDATE action_operations SET state='failed',status_code=409,result_json=?,updated_at=? WHERE link_id=? AND idempotency_key=?")
       .run(JSON.stringify(body), Date.now(), auth.link.id, idempotencyKey);
@@ -231,22 +316,22 @@ async function runStackAction(request, response, auth, action) {
   }
   try {
     // Audit intent must be durable before crossing the Docker mutation boundary.
-    audit(auth.link.id, `${action}_intent`, 'allowed', { operationId: idempotencyKey }, request);
-    const outcomes = await stackActions[action].execute(auth.link.target_stack_ref, auth.link.target_project_name);
+    audit(auth.link.id, `${action}_intent`, 'allowed', { operationId: idempotencyKey, ...targetAuditDetail(target) }, request);
+    const outcomes = await stackActions[action].execute(target.stackRef, target.projectName);
     const outcome = outcomes.every((item) => item.success) ? 'succeeded' : 'failed';
     const statusCode = outcome === 'succeeded' ? 200 : 207;
     // Refresh the cached snapshot immediately so the portal reflects the new
     // power state on its next read instead of waiting for the 60s collector.
     let snapshotRefreshed = false;
     try {
-      await collectStack(auth.link.target_stack_ref, auth.link.target_project_name);
+      await collectStack(target.stackRef, target.projectName, { urgent: true });
       snapshotRefreshed = true;
     } catch {
       // The lifecycle result stays authoritative; the collector already records
       // any named cache failure and the browser can retry its status refresh.
     }
-    const body = { action, operationId: idempotencyKey, outcomes, snapshotRefreshed };
-    audit(auth.link.id, `${action}_outcome`, outcome, { operationId: idempotencyKey, succeeded: outcomes.filter((item) => item.success).length, failed: outcomes.filter((item) => !item.success).length }, request);
+    const body = { action, operationId: idempotencyKey, outcomes, snapshotRefreshed, ...(target.group ? { app: target.key } : {}) };
+    audit(auth.link.id, `${action}_outcome`, outcome, { operationId: idempotencyKey, succeeded: outcomes.filter((item) => item.success).length, failed: outcomes.filter((item) => !item.success).length, ...targetAuditDetail(target) }, request);
     db.prepare("UPDATE action_operations SET state='completed',status_code=?,result_json=?,updated_at=? WHERE link_id=? AND idempotency_key=?")
       .run(statusCode, JSON.stringify(body), Date.now(), auth.link.id, idempotencyKey);
     return json(response, statusCode, body);
@@ -254,17 +339,17 @@ async function runStackAction(request, response, auth, action) {
     const body = { error: stackActions[action].failure, operationId: idempotencyKey };
     db.prepare("UPDATE action_operations SET state='failed',status_code=500,result_json=?,updated_at=? WHERE link_id=? AND idempotency_key=?")
       .run(JSON.stringify(body), Date.now(), auth.link.id, idempotencyKey);
-    try { audit(auth.link.id, `${action}_outcome`, 'failed', { operationId: idempotencyKey }, request); } catch { /* original audit or Docker failure remains authoritative */ }
+    try { audit(auth.link.id, `${action}_outcome`, 'failed', { operationId: idempotencyKey, ...targetAuditDetail(target) }, request); } catch { /* original audit or Docker failure remains authoritative */ }
     throw error;
   } finally {
-    releaseLease(auth.link.target_stack_ref, leaseOwner);
+    releaseLease(target.stackRef, leaseOwner);
   }
 }
 
 async function admin(request, response, url) {
   if (!safeEqual(request.headers.authorization ?? '', `Bearer ${adminToken}`)) return genericAuthError(response);
   if (url.pathname === '/admin/health') {
-    return json(response, 200, { healthy: true, protocolVersion: PROTOCOL_VERSION, schemaVersion: SCHEMA_VERSION, buildDigest: process.env.PORTAL_BUILD_DIGEST ?? null });
+    return json(response, 200, { healthy: true, protocolVersion: PROTOCOL_VERSION, schemaVersion: SCHEMA_VERSION, features: RUNTIME_FEATURES, buildDigest: process.env.PORTAL_BUILD_DIGEST ?? null });
   }
   if (url.pathname === '/admin/backup' && request.method === 'POST') {
     await db.backup('/data/portal.db.preupdate');
@@ -277,24 +362,78 @@ async function admin(request, response, url) {
     }
     const existingOperation = db.prepare('SELECT result_json FROM applied_operations WHERE operation_id = ?').get(body.operationId);
     if (existingOperation) return json(response, 200, JSON.parse(existingOperation.result_json));
-    const policy = validateLinkPolicy(body.policy);
+    let policy;
+    try {
+      policy = validateLinkPolicy(body.policy);
+    } catch {
+      return json(response, 400, { error: 'Invalid link policy' });
+    }
     const existing = db.prepare('SELECT revision, created_at FROM links WHERE id = ?').get(policy.id);
     if (existing && existing.revision !== body.expectedRevision) return json(response, 409, { error: 'Revision conflict', revision: existing.revision });
     const revision = (existing?.revision ?? 0) + 1;
+    // A classic policy has one implicit target; a group policy lists them.
+    const scopeTargets = policy.targets ?? [{ stackRef: policy.targetStackRef, expectedProjectName: policy.expectedProjectName }];
+    // Validate both immutable scope labels of every target and seed the read
+    // cache before the policy can become remotely active. One failing target
+    // rejects the whole policy so a link is never partially scoped.
+    const failedTargets = [];
+    await Promise.all(scopeTargets.map(async (target, index) => {
+      // A scope failure is definitive. Anything else (a slow or busy Docker
+      // API) is transient, so it gets one more attempt before it counts.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          await collectStack(target.stackRef, target.expectedProjectName, { recordFailure: false });
+          return;
+        } catch (error) {
+          const code = collectionErrorCode(error);
+          if (code === 'PORTAL_SCOPE_MISMATCH' || attempt === 1) {
+            failedTargets.push({ index, code });
+            return;
+          }
+        }
+      }
+    }));
+    failedTargets.sort((left, right) => left.index - right.index);
+    if (failedTargets.length > 0) {
+      // Only a real label mismatch is a scope failure; if every failure was a
+      // sampling problem the owner should simply retry.
+      const code = failedTargets.some((target) => target.code === 'PORTAL_SCOPE_MISMATCH') ? 'PORTAL_SCOPE_MISMATCH' : 'PORTAL_METRICS_UNAVAILABLE';
+      return json(response, 422, { error: 'Target validation failed', code, failedTargets });
+    }
     const now = Date.now();
-    const result = { linkId: policy.id, revision, appliedAt: now };
-    // Validate both immutable scope labels and seed the read cache before the
-    // policy can become remotely active.
-    await collectStack(policy.targetStackRef, policy.expectedProjectName);
-    db.transaction(() => {
+    const result = { linkId: policy.id, revision, appliedAt: now, targetCount: scopeTargets.length };
+    // Target validation above takes seconds and yields to other requests. The
+    // revision is therefore checked again here, atomically with the write: a
+    // revoke (or another apply, or a removal) that landed in the meantime must
+    // win, never be silently undone by this stale policy.
+    const outcome = db.transaction(() => {
+      const replayed = db.prepare('SELECT result_json FROM applied_operations WHERE operation_id = ?').get(body.operationId);
+      if (replayed) return { replay: JSON.parse(replayed.result_json) };
+      const current = db.prepare('SELECT revision FROM links WHERE id = ?').get(policy.id);
+      if ((current?.revision ?? null) !== (existing?.revision ?? null)) return { conflict: current?.revision ?? 0 };
+      const hadTargets = Boolean(db.prepare('SELECT 1 FROM link_targets WHERE link_id=? LIMIT 1').get(policy.id));
       db.prepare(`INSERT INTO links (id, installation_id, target_stack_ref, target_project_name, client_label, token_hash, token_version, passcode_hash, permissions, branding, expires_at, revoked_at, revision, created_at, updated_at)
         VALUES (@id, @installationId, @targetStackRef, @expectedProjectName, @clientLabel, @tokenHash, @tokenVersion, @passcodeHash, @permissions, @brandingJson, @expiresAt, NULL, @revision, @createdAt, @updatedAt)
         ON CONFLICT(id) DO UPDATE SET target_project_name=excluded.target_project_name,client_label=excluded.client_label, token_hash=excluded.token_hash, token_version=excluded.token_version, passcode_hash=excluded.passcode_hash, permissions=excluded.permissions, branding=excluded.branding, expires_at=excluded.expires_at, revoked_at=NULL, revision=excluded.revision, updated_at=excluded.updated_at`)
-        .run({ ...policy, passcodeHash: policy.passcodeHash ?? null, permissions: JSON.stringify(policy.permissions), brandingJson: JSON.stringify(policy.branding), revision, createdAt: existing?.created_at ?? now, updatedAt: now });
+        .run({ ...policy, targets: null, passcodeHash: policy.passcodeHash ?? null, permissions: JSON.stringify(policy.permissions), brandingJson: JSON.stringify(policy.branding), revision, createdAt: existing?.created_at ?? now, updatedAt: now });
+      // A classic link's stack stays immutable across re-applies (the upsert
+      // above never rewrites it). A group link's first member can change, so
+      // the legacy column follows targets[0] whenever group scope is involved.
+      if (policy.targets || hadTargets) {
+        db.prepare('UPDATE links SET target_stack_ref=? WHERE id=?').run(policy.targetStackRef, policy.id);
+      }
+      db.prepare('DELETE FROM link_targets WHERE link_id=?').run(policy.id);
+      const insertTarget = db.prepare('INSERT INTO link_targets (link_id,position,target_key,stack_ref,project_name,label) VALUES (?,?,?,?,?,?)');
+      for (const [position, target] of (policy.targets ?? []).entries()) {
+        insertTarget.run(policy.id, position, deriveTargetKey(sessionSecret, policy.id, target.stackRef), target.stackRef, target.expectedProjectName, target.label);
+      }
       db.prepare('INSERT INTO link_revisions (link_id, revision, policy_json, created_at) VALUES (?, ?, ?, ?)').run(policy.id, revision, JSON.stringify({ ...policy, tokenHash: '[REDACTED]', passcodeHash: policy.passcodeHash ? '[REDACTED]' : null }), now);
       db.prepare('INSERT INTO applied_operations (operation_id, kind, result_json, applied_at) VALUES (?, ?, ?, ?)').run(body.operationId, 'apply_link', JSON.stringify(result), now);
+      return {};
     })();
-    audit(policy.id, 'policy_applied', 'succeeded', { revision });
+    if (outcome.replay) return json(response, 200, outcome.replay);
+    if ('conflict' in outcome) return json(response, 409, { error: 'Revision conflict', revision: outcome.conflict });
+    audit(policy.id, 'policy_applied', 'succeeded', { revision, targetCount: scopeTargets.length });
     return json(response, 200, result);
   }
   if (url.pathname === '/admin/actions' && request.method === 'POST') {
@@ -447,13 +586,30 @@ async function publicApi(request, response, url) {
     const auth = requirePermission(request, response, 'view_status');
     if (!auth) return;
     if (rateLimit(`read:${auth.link.id}`, 120, 60_000)) return json(response, 429, { error: 'Try again later' }, { 'retry-after': '60' });
-    const cached = db.prepare('SELECT * FROM stack_snapshots WHERE stack_ref=?').get(auth.link.target_stack_ref);
+    const resolved = requireTarget(request, response, url, auth);
+    if (!resolved) return;
+    if (resolved.kind === 'list') {
+      const selectCached = db.prepare('SELECT * FROM stack_snapshots WHERE stack_ref=?');
+      const apps = resolved.targets.map((item) => groupAppEntry(item, selectCached.get(item.stackRef)));
+      audit(auth.link.id, 'dashboard_view', 'allowed', { scope: 'group' }, request);
+      return json(response, 200, {
+        scope: 'group',
+        clientLabel: auth.link.client_label,
+        branding: JSON.parse(auth.link.branding || '{}'),
+        permissions: effectivePermissions(auth),
+        expiresAt: auth.link.expires_at,
+        apps,
+        summary: summarizeGroupApps(apps),
+      });
+    }
+    const target = resolved.target;
+    const cached = db.prepare('SELECT * FROM stack_snapshots WHERE stack_ref=?').get(target.stackRef);
     if (!cached?.snapshot_json || !cached?.metrics_json || !cached.last_success_at) {
       return json(response, 503, { error: 'Metrics are not available yet', code: cached?.last_error_code ?? 'PORTAL_METRICS_UNAVAILABLE' });
     }
     const snapshot = JSON.parse(cached.snapshot_json);
     const storedMetrics = JSON.parse(cached.metrics_json);
-    const history = addCounterRates(db.prepare('SELECT bucket_at AS at,cpu_percent AS cpuPercent,memory_bytes AS memoryBytes,memory_limit AS memoryLimit,rx_bytes AS rxBytes,tx_bytes AS txBytes,storage_bytes AS storageBytes,block_read_bytes AS blockReadBytes,block_write_bytes AS blockWriteBytes,running,total FROM resource_points_1m WHERE stack_ref=? ORDER BY bucket_at DESC LIMIT 60').all(auth.link.target_stack_ref).reverse());
+    const history = addCounterRates(db.prepare('SELECT bucket_at AS at,cpu_percent AS cpuPercent,memory_bytes AS memoryBytes,memory_limit AS memoryLimit,rx_bytes AS rxBytes,tx_bytes AS txBytes,storage_bytes AS storageBytes,block_read_bytes AS blockReadBytes,block_write_bytes AS blockWriteBytes,running,total FROM resource_points_1m WHERE stack_ref=? ORDER BY bucket_at DESC LIMIT 60').all(target.stackRef).reverse());
     const latestRates = history.at(-1);
     const metrics = {
       ...storedMetrics,
@@ -461,11 +617,13 @@ async function publicApi(request, response, url) {
       txBytesPerSecond: latestRates?.txBytesPerSecond ?? null,
     };
     const stale = cached.last_success_at < Date.now() - 150_000 || Boolean(cached.last_error_code);
-    audit(auth.link.id, 'dashboard_view', 'allowed', { stale }, request);
+    audit(auth.link.id, 'dashboard_view', 'allowed', { stale, ...targetAuditDetail(target) }, request);
     return json(response, 200, {
+      scope: target.group ? 'group' : 'app',
+      ...(target.group ? { app: { key: target.key, label: target.label } } : {}),
       clientLabel: auth.link.client_label,
       branding: JSON.parse(auth.link.branding || '{}'),
-      permissions: JSON.parse(auth.link.permissions),
+      permissions: effectivePermissions(auth),
       expiresAt: auth.link.expires_at,
       snapshot,
       metrics,
@@ -493,8 +651,10 @@ async function publicApi(request, response, url) {
     const logsEnabled = db.prepare("SELECT value FROM runtime_metadata WHERE key='logs_enabled'").get()?.value === 'true';
     if (!logsEnabled) return json(response, 403, { error: 'Recent logs are disabled by the owner' });
     if (rateLimit(`logs:${auth.link.id}`, 10, 60_000)) return json(response, 429, { error: 'Try again later' }, { 'retry-after': '60' });
-    const logs = await getStackLogs(auth.link.target_stack_ref, auth.link.target_project_name);
-    audit(auth.link.id, 'logs_view', 'allowed', {}, request);
+    const resolved = requireTarget(request, response, url, auth, { required: true });
+    if (!resolved) return;
+    const logs = await getStackLogs(resolved.target.stackRef, resolved.target.projectName);
+    audit(auth.link.id, 'logs_view', 'allowed', targetAuditDetail(resolved.target), request);
     return json(response, 200, { logs });
   }
   const actionMatch = url.pathname.match(/^\/api\/(restart|start|suspend)$/);
@@ -502,7 +662,9 @@ async function publicApi(request, response, url) {
     const action = actionMatch[1];
     const auth = requirePermission(request, response, action);
     if (!auth) return;
-    return runStackAction(request, response, auth, action);
+    const resolved = requireTarget(request, response, url, auth, { required: true });
+    if (!resolved) return;
+    return runStackAction(request, response, auth, action, resolved.target);
   }
   return json(response, 404, { error: 'Not found' });
 }

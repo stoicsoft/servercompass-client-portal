@@ -1,5 +1,10 @@
 export const PROTOCOL_VERSION = 3;
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
+// Additive capabilities a desktop can detect from the broker health response
+// without a protocol bump. `multi_target`: one link may cover several
+// applications (a "group link") through the optional policy `targets` array.
+export const RUNTIME_FEATURES = Object.freeze(['multi_target']);
+export const MAX_LINK_TARGETS = 50;
 export const PERMISSIONS = Object.freeze([
   'view_status',
   'view_metrics',
@@ -45,6 +50,38 @@ export function validateBranding(value, fallbackName = DEFAULT_BRANDING.name) {
   return { name, logoDataUrl, primaryColor: primaryColor.toUpperCase() };
 }
 
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+
+// Optional multi-application scope. Absent/null means a classic single-app
+// link. When present, the first entry must mirror the legacy
+// targetStackRef/expectedProjectName pair so those columns stay meaningful.
+export function validateLinkTargets(value, legacyStackRef, legacyProjectName) {
+  if (value == null) return null;
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_LINK_TARGETS) {
+    throw new Error('Invalid targets');
+  }
+  const allowedKeys = new Set(['stackRef', 'expectedProjectName', 'label']);
+  const seen = new Set();
+  const targets = value.map((target) => {
+    if (!target || typeof target !== 'object' || Array.isArray(target)) throw new Error('Invalid target');
+    if (Object.keys(target).some((key) => !allowedKeys.has(key))) throw new Error('Unknown target field');
+    for (const key of ['stackRef', 'expectedProjectName']) {
+      if (typeof target[key] !== 'string' || !target[key].trim() || target[key].length > 256 || /[\0\r\n]/.test(target[key])) {
+        throw new Error(`Invalid target ${key}`);
+      }
+    }
+    const label = typeof target.label === 'string' ? target.label.trim() : '';
+    if (!label || label.length > 80 || CONTROL_CHARACTERS.test(label)) throw new Error('Invalid target label');
+    if (seen.has(target.stackRef)) throw new Error('Duplicate target stackRef');
+    seen.add(target.stackRef);
+    return { stackRef: target.stackRef, expectedProjectName: target.expectedProjectName, label };
+  });
+  if (targets[0].stackRef !== legacyStackRef || targets[0].expectedProjectName !== legacyProjectName) {
+    throw new Error('The first target must match targetStackRef and expectedProjectName');
+  }
+  return targets;
+}
+
 export function validateLinkPolicy(value) {
   if (!value || typeof value !== 'object') throw new Error('Policy is required');
   const requiredStrings = ['id', 'installationId', 'targetStackRef', 'expectedProjectName', 'clientLabel', 'tokenHash'];
@@ -72,5 +109,6 @@ export function validateLinkPolicy(value) {
     ...value,
     permissions,
     branding: validateBranding(value.branding, value.clientLabel.trim()),
+    targets: validateLinkTargets(value.targets, value.targetStackRef, value.expectedProjectName),
   };
 }

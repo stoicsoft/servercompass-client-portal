@@ -132,7 +132,19 @@ export function openBrokerDatabase(filename) {
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (link_id, idempotency_key)
     );
+    CREATE TABLE IF NOT EXISTS link_targets (
+      link_id TEXT NOT NULL REFERENCES links(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      target_key TEXT NOT NULL,
+      stack_ref TEXT NOT NULL,
+      project_name TEXT NOT NULL,
+      label TEXT NOT NULL,
+      PRIMARY KEY (link_id, position),
+      UNIQUE (link_id, target_key),
+      UNIQUE (link_id, stack_ref)
+    );
     CREATE INDEX IF NOT EXISTS idx_links_stack ON links(target_stack_ref);
+    CREATE INDEX IF NOT EXISTS idx_link_targets_stack ON link_targets(stack_ref);
     CREATE INDEX IF NOT EXISTS idx_audit_link_time ON audit_events(link_id, created_at DESC);
   `);
   const sessionColumns = db.prepare('PRAGMA table_info(sessions)').all();
@@ -158,7 +170,7 @@ export function openBrokerDatabase(filename) {
   if (!actionColumns.some((column) => column.name === 'action_kind')) {
     db.exec("ALTER TABLE action_operations ADD COLUMN action_kind TEXT NOT NULL DEFAULT 'restart';");
   }
-  db.prepare(`INSERT OR REPLACE INTO runtime_metadata (key, value) VALUES ('schema_version', '3')`).run();
+  db.prepare(`INSERT OR REPLACE INTO runtime_metadata (key, value) VALUES ('schema_version', '4')`).run();
   db.prepare(`INSERT OR IGNORE INTO runtime_metadata (key, value) VALUES ('actions_enabled', 'false')`).run();
   db.prepare(`INSERT OR IGNORE INTO runtime_metadata (key, value) VALUES ('lifecycle_enabled', 'false')`).run();
   db.prepare(`INSERT OR IGNORE INTO runtime_metadata (key, value) VALUES ('logs_enabled', 'false')`).run();

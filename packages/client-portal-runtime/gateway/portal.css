@@ -57,10 +57,10 @@ button svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke
 .status-meta { position: relative; z-index: 1; min-width: 260px; max-width: 420px; padding: 15px 17px; border: 1px solid color-mix(in srgb, var(--accent) 14%, var(--border)); border-radius: 13px; background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(10px); }
 .status-meta p { margin: 0; }
 .status-meta p + p { margin-top: 5px; }
-#message { font-size: 14px; font-weight: 700; }
-#message[data-kind="success"] { color: #087a55; }
-#message[data-kind="warning"] { color: #a16207; }
-#message[data-kind="error"] { color: #b42318; }
+.status-message { font-size: 14px; font-weight: 700; }
+.status-message[data-kind="success"] { color: #087a55; }
+.status-message[data-kind="warning"] { color: #a16207; }
+.status-message[data-kind="error"] { color: #b42318; }
 .subtle { color: var(--muted); font-size: 13px; line-height: 1.55; }
 
 .metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 16px 0; }
@@ -80,7 +80,19 @@ button svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke
 .services li { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 44px; border-top: 1px solid #edf1f5; }
 .services li:first-child { border-top: 0; }
 .pill { font-size: 12px; font-weight: 700; text-transform: capitalize; border-radius: 999px; background: var(--surface-muted); color: var(--muted); padding: 5px 9px; }
-.pill[data-state="running"] { color: #087a55; background: #ecfdf5; }
+.pill[data-state="running"], .pill[data-state="healthy"] { color: #087a55; background: #ecfdf5; }
+.pill[data-state="degraded"], .pill[data-state="unhealthy"] { color: #a16207; background: #fef9c3; }
+
+.overview-hero { min-height: 150px; }
+.overview-value { margin: 10px 0 0; font-size: clamp(26px, 4vw, 38px); line-height: 1.1; font-weight: 760; letter-spacing: -.035em; }
+.back-button { margin: 0 0 14px; padding: 0 12px; }
+.app-list { list-style: none; padding: 0; margin: 16px 0 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.app-list li { min-width: 0; }
+.app-card { display: block; width: 100%; min-height: 0; height: auto; padding: 18px 19px; text-align: left; font-weight: 400; border-radius: 16px; box-shadow: 0 7px 25px rgba(15, 23, 42, .035); }
+.app-card:hover { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+.app-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.app-card-name { min-width: 0; font-size: 17px; font-weight: 720; letter-spacing: -.015em; overflow-wrap: anywhere; }
+.app-card-meta { display: block; margin-top: 9px; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .chart-card { overflow: hidden; }
 .chart-heading { margin-bottom: 8px; }
 .chart { display: block; width: 100%; height: auto; max-height: 250px; border-bottom: 1px solid var(--border); }
@@ -130,7 +142,7 @@ footer { display: flex; align-items: center; justify-content: space-between; gap
   .header-actions { width: 100%; max-width: none; justify-content: flex-start; }
   .quiet-button { margin-left: auto; }
   .status-hero { min-height: 0; padding: 23px 21px; }
-  .content-grid { grid-template-columns: 1fr; }
+  .content-grid, .app-list { grid-template-columns: 1fr; }
   .card.full { grid-column: auto; }
   footer { align-items: flex-start; flex-direction: column; }
 }
@@ -157,9 +169,10 @@ footer { display: flex; align-items: center; justify-content: space-between; gap
   .health-indicator[data-state="healthy"] { box-shadow: 0 0 0 6px #164c3c; }
   .health-indicator[data-state="degraded"], .health-indicator[data-state="unhealthy"] { box-shadow: 0 0 0 6px #4c3714; }
   .health-indicator[data-state="stopped"] { box-shadow: 0 0 0 6px #2a3950; }
-  #message[data-kind="success"] { color: #8be0bc; }
-  #message[data-kind="warning"] { color: #f7cf78; }
-  #message[data-kind="error"], .auth-message { color: #fda29b; }
-  .pill[data-state="running"] { color: #8be0bc; background: #0d3328; }
+  .status-message[data-kind="success"] { color: #8be0bc; }
+  .status-message[data-kind="warning"] { color: #f7cf78; }
+  .status-message[data-kind="error"], .auth-message { color: #fda29b; }
+  .pill[data-state="running"], .pill[data-state="healthy"] { color: #8be0bc; background: #0d3328; }
+  .pill[data-state="degraded"], .pill[data-state="unhealthy"] { color: #f7cf78; background: #4c3714; }
 }
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; transition: none !important; animation: none !important; } }

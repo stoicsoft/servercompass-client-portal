@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "channel": "stable",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "protocolVersion": 3,
-  "publishedAt": "2026-07-13T08:24:22Z",
-  "releaseUrl": "https://github.com/stoicsoft/servercompass-client-portal/releases/tag/v0.3.0",
+  "publishedAt": "2026-12-06T11:11:02Z",
+  "releaseUrl": "https://github.com/stoicsoft/servercompass-client-portal/releases/tag/v0.4.0",
   "sourceUrl": "https://github.com/stoicsoft/servercompass-client-portal",
   "images": {
-    "gateway": "ghcr.io/stoicsoft/servercompass-client-portal/gateway@sha256:a318a73729ce97750aa91bb5969fdd69f7ea6b25da657c21e00e36718f2d6302",
-    "broker": "ghcr.io/stoicsoft/servercompass-client-portal/broker@sha256:a2bc7278484f20435cc25bf30959b079be24975ee785ac9ddccf6d2f617bc184"
+    "gateway": "ghcr.io/stoicsoft/servercompass-client-portal/gateway@sha256:97050b07b78b2919ca0b5fbe1f4102d8a58f1fa5c7cfb50ee35ea171561b685e",
+    "broker": "ghcr.io/stoicsoft/servercompass-client-portal/broker@sha256:709afcbb927767bbb8f7509dc834ae320bbd379453733417d3b752fb7a074cd1"
   },
   "capabilities": {
     "restart": true,

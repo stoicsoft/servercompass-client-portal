@@ -8,6 +8,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* /root/.npm
 
 FROM node:22-bookworm-slim
+# The base image can lag Debian security updates; take the fixed packages so the
+# release scan gate (HIGH/CRITICAL with a fix available) reflects this image.
+RUN apt-get update \n    && apt-get upgrade -y --no-install-recommends \n    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY --from=dependencies /client-portal-protocol /client-portal-protocol
